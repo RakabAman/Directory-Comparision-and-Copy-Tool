@@ -453,126 +453,345 @@ def human(size):
     return f"{size:.0f} {unit}" if unit == "B" else f"{size:.1f} {unit}"
 
 
-def gui():
+SETTINGS = os.path.expanduser("~/.dircopy.json")
+THEMES = {  # bg, panel, text, muted, line, accent, green, red
+    False: ("#eef1f5", "#ffffff", "#17202b", "#5d6978", "#d5dbe3", "#1f5fd1", "#0a6b25", "#b00020"),
+    True: ("#171c23", "#212833", "#e8edf3", "#9aa6b5", "#343d4b", "#4c8dff", "#62c985", "#ff7b8a")}
+MODES = {"all": "Everything missing", "skip": "All except a list", "only": "Only what's in a list"}
+
+
+MAX_ROWS = 5000  # drawing more makes the table sluggish
+RULE_KINDS = {"Extension": "jpg, png", "File or folder name": "Thumbs.db",
+              "Name contains": "draft", "Name starts with": "~", "Name ends with": "_old.docx",
+              "Wildcard pattern": "report_??.*", "Regex": r"(^|/)IMG_\d+\.jpg$"}
+PIECES = (("Start of name", "(^|/)"), ("Any text", "[^/]*"), ("Numbers", r"\d+"),
+          ("Date", r"\d{4}-\d{2}-\d{2}"), ("Dot", r"\."), ("Either", "(a|b)"), ("End", "$"))
+
+
+def build_rules(kind, value, only=False):
+    """Turn a choice and what was typed into rule lines."""
+    value = value.strip()
+    if not value:
+        return []
+    safe = re.escape(value)
+    if kind == "Extension":
+        lines = ["*." + e.strip().lstrip("*.") for e in value.split(",") if e.strip().lstrip("*.")]
+    elif kind == "Wildcard pattern":
+        # a plain word would otherwise be read as an exact path
+        lines = [value if "*" in value or "?" in value else f"*{value}*"]
+    else:
+        lines = ["re:" + {"File or folder name": f"(^|/){safe}$",
+                          "Name contains": f"(^|/)[^/]*{safe}[^/]*$",
+                          "Name starts with": f"(^|/){safe}[^/]*$",
+                          "Name ends with": f"{safe}$", "Regex": value}[kind]]
+    return ["+ " + line if only else line for line in lines]
+
+
+def from_example(name):
+    """A regex for names like the example, with any run of digits."""
+    parts = re.split(r"(\d+)", name.strip())
+    return "(^|/)" + "".join(r"\d+" if p.isdigit() else re.escape(p) for p in parts) + "$"
+
+
+def rule_dialog(app, source, ignore_case, on_add, background):
     import tkinter as tk
+    from itertools import islice
+    from tkinter import ttk
+
+    files = []
+    if os.path.isdir(source):
+        found = walk(source, Rules([], [], False), lambda *a: None)
+        files = [rel for rel, _, is_dir in islice(found, 5000) if not is_dir]
+    win = tk.Toplevel(app, background=background)
+    win.title("Add rule")
+    win.transient(app)
+    box = ttk.Frame(win, padding=8)
+    box.pack(fill="both", expand=True)
+    box.columnconfigure(1, weight=1)
+    action, kind = tk.StringVar(value="skip"), tk.StringVar(value="Extension")
+    value, example = tk.StringVar(), tk.StringVar()
+
+    ttk.Label(box, text="Action").grid(row=0, column=0, sticky="w")
+    top = ttk.Frame(box)
+    top.grid(row=0, column=1, sticky="w")
+    for text, key in (("Skip", "skip"), ("Copy only", "only")):
+        ttk.Radiobutton(top, text=text, value=key, variable=action, style="Bar.TRadiobutton", command=lambda: update()).pack(side="left", padx=(0, 16))
+    ttk.Label(box, text="Match by").grid(row=1, column=0, sticky="w", pady=4)
+    chooser = ttk.Combobox(box, textvariable=kind, values=list(RULE_KINDS), state="readonly")
+    chooser.grid(row=1, column=1, sticky="ew")
+    ttk.Label(box, text="Value").grid(row=2, column=0, sticky="w", padx=(0, 8))
+    entry = ttk.Entry(box, textvariable=value, width=50)
+    entry.grid(row=2, column=1, sticky="ew")
+    hint = ttk.Label(box)
+    hint.grid(row=3, column=1, sticky="w")
+
+    helper = ttk.Frame(box)
+    ttk.Label(helper, text="Click to insert at the cursor").grid(row=0, column=0, columnspan=4, sticky="w")
+
+    def insert(piece):
+        entry.insert("insert", piece)
+        entry.focus_set()
+
+    for i, (text, piece) in enumerate(PIECES):
+        ttk.Button(helper, text=text, command=lambda p=piece: insert(p)).grid(
+            row=1 + i // 4, column=i % 4, sticky="ew", padx=2, pady=2)
+    ttk.Label(helper, text="Or type an example file name").grid(row=3, column=0, columnspan=4,
+                                                                sticky="w", pady=(8, 0))
+    ttk.Entry(helper, textvariable=example).grid(row=4, column=0, columnspan=3, sticky="ew", padx=2)
+    ttk.Button(helper, text="Make pattern",
+               command=lambda: example.get().strip() and value.set(from_example(example.get()))).grid(row=4, column=3)
+
+    result = ttk.Label(box, wraplength=440, justify="left")
+    result.grid(row=5, column=0, columnspan=2, sticky="w", pady=(4, 2))
+    matches = tk.Listbox(box, height=6)
+    matches.grid(row=6, column=0, columnspan=2, sticky="nsew")
+
+    def add(*_):
+        if "disabled" not in ok.state():
+            on_add("\n".join(build_rules(kind.get(), value.get(), action.get() == "only")))
+            win.destroy()
+
+    buttons = ttk.Frame(box)
+    buttons.grid(row=7, column=0, columnspan=2, sticky="e", pady=(6, 0))
+    ttk.Button(buttons, text="Cancel", command=win.destroy).pack(side="left", padx=8)
+    ok = ttk.Button(buttons, text="Add rule", style="Accent.TButton", command=add)
+    ok.pack(side="left")
+
+    def update(*_):
+        hint["text"] = "Example: " + RULE_KINDS[kind.get()]
+        if kind.get() == "Regex":
+            helper.grid(row=4, column=0, columnspan=2, sticky="ew", pady=(6, 0))
+        else:
+            helper.grid_remove()
+        matches.delete(0, "end")
+        lines = build_rules(kind.get(), value.get())
+        ok.state(["disabled"])
+        if not lines:
+            result["text"] = "Type a value to see which files match."
+            return
+        try:
+            test = Rules(lines, [], ignore_case)
+        except ValueError as err:
+            result["text"] = str(err)
+            return
+        ok.state(["!disabled"])
+        hits = []
+        for rel in files:
+            parts = rel.split("/")
+            if any(test.skipped("/".join(parts[:i + 1])) for i in range(len(parts))):
+                hits.append(rel)
+        verb = "copied (nothing else)" if action.get() == "only" else "skipped"
+        result["text"] = (f"{len(hits)} of {len(files)} files checked would be {verb}."
+                          if files else "Choose a From folder to see matching files.")
+        matches.insert("end", *hits[:200])
+
+    pending = []
+
+    def typed(*_):
+        ok.state(["disabled"])  # until the new value has been checked
+        while pending:
+            win.after_cancel(pending.pop())
+        pending.append(win.after(200, update))
+
+    value.trace_add("write", typed)
+    chooser.bind("<<ComboboxSelected>>", lambda e: (value.set(""), update()))
+    win.bind("<Return>", add)
+    win.bind("<Escape>", lambda e: win.destroy())
+    update()
+    win.geometry(f"+{app.winfo_rootx() + 60}+{app.winfo_rooty() + 60}")
+    win.grab_set()
+    entry.focus_set()
+    return win
+
+
+def gui():
+    import json, tkinter as tk
     from tkinter import filedialog as fd, ttk
 
+    try:
+        with open(SETTINGS, encoding="utf-8") as f:
+            saved = dict(json.load(f))
+    except (OSError, ValueError, TypeError):
+        saved = {}
+    if NT:  # sharp text on high-DPI screens
+        try:
+            import ctypes
+            ctypes.windll.shcore.SetProcessDpiAwareness(1)
+        except (OSError, AttributeError):
+            pass
     app = tk.Tk()
-    app.title("DirCopy Manager")
-    app.minsize(760, 660)
-    app.columnconfigure(1, weight=1)
-    app.rowconfigure(11, weight=1)
-    v = {}
-    paths = [("source", "Source folder", fd.askdirectory),
-             ("dest", "Destination folder", fd.askdirectory),
-             ("list_file", "List (file or folder)", fd.askopenfilename),
-             ("record", "Copy history file", fd.asksaveasfilename)]
-    for row, (key, label, ask) in enumerate(paths):
-        v[key] = tk.StringVar()
-        row += row > 2  # leave row 3 for the list type
+    app.title("DirCopy")
+    scale = app.winfo_fpixels("1i") / 96
+    app.geometry(f"{int(820 * scale)}x{min(int(600 * scale), app.winfo_screenheight() - 80)}")
+    app.minsize(int(700 * scale), int(440 * scale))
+    font = "Segoe UI" if NT else "TkDefaultFont"
 
-        def browse(var=v[key], ask=ask, key=key):
-            extra = {}
-            if ask == fd.asksaveasfilename:
-                extra["defaultextension"] = ".txt"
-                extra["confirmoverwrite"] = False  # the list is merged
-            path = ask(**extra)
-            if path:
-                var.set(path)
+    def var(key, default, kind=tk.StringVar):
+        return kind(value=saved.get(key, default))
 
-        ttk.Label(app, text=label).grid(row=row, column=0, sticky="w", padx=8)
-        ttk.Entry(app, textvariable=v[key]).grid(row=row, column=1, sticky="ew", pady=2)
-        if key != "list_file":
-            ttk.Button(app, text="Browse", command=browse).grid(row=row, column=2, padx=8)
-            continue
-        both = ttk.Frame(app)
-        both.grid(row=row, column=2, padx=8)
+    v = {k: var(k, "") for k in ("source", "dest", "list_file", "record", "max_mb", "days")}
+    v["mode"] = var("mode", "all")
+    v["threads"] = var("threads", "8")
+    for key, default in (("update", False), ("ignore_case", NT), ("robo", NT), ("dark", False)):
+        v[key] = var(key, default, tk.BooleanVar)
 
-        def folder(var=v[key]):
-            path = fd.askdirectory()
-            if path:
-                var.set(path)
+    def button(parent, text, command, style="TButton"):
+        return ttk.Button(parent, text=text, command=command, style=style)
 
-        ttk.Button(both, text="File", width=6, command=browse).pack(side="left")
-        ttk.Button(both, text="Folder", width=6, command=folder).pack(side="left")
+    def path_row(parent, row, label, key, asks):
+        ttk.Label(parent, text=label, style="Panel.TLabel").grid(row=row, column=0, sticky="w", padx=(0, 10))
+        ttk.Entry(parent, textvariable=v[key]).grid(row=row, column=1, sticky="ew", pady=1)
+        box = ttk.Frame(parent, style="Panel.TFrame")
+        box.grid(row=row, column=2, sticky="w")
+        for text, ask in asks:
+            def pick(ask=ask, key=key):
+                extra = {}
+                if ask == fd.asksaveasfilename:
+                    extra = {"defaultextension": ".txt", "confirmoverwrite": False}
+                path = ask(**extra)
+                if path:
+                    v[key].set(path)
+            button(box, text, pick).pack(side="left", padx=(6, 0))
 
-    mode = tk.BooleanVar()
-    kinds = ttk.Frame(app)
-    kinds.grid(row=3, column=1, sticky="w")
-    ttk.Label(app, text="Use list as").grid(row=3, column=0, sticky="w", padx=8)
-    ttk.Radiobutton(kinds, text="Skip list", variable=mode, value=False).pack(side="left")
-    ttk.Radiobutton(kinds, text="Copy list", variable=mode, value=True).pack(side="left", padx=12)
+    def panel(parent):
+        frame = ttk.Frame(parent, style="Panel.TFrame", padding=(8, 4))
+        frame.columnconfigure(1, weight=1)
+        return frame
 
-    ttk.Label(app, text="Extra rules (one per line)\n*.tmp  skips these\n+ *.jpg  copies only these").grid(
-        row=6, column=0, sticky="nw", padx=8)
-    rules = tk.Text(app, height=4)
-    rules.grid(row=6, column=1, columnspan=2, sticky="ew", padx=(0, 8), pady=4)
-    opts = ttk.Frame(app)
-    opts.grid(row=7, column=0, columnspan=3, pady=4)
-    update, ignore = tk.BooleanVar(), tk.BooleanVar(value=NT)
-    ttk.Checkbutton(opts, text="Update older files (with backup)", variable=update).pack(side="left")
-    ttk.Checkbutton(opts, text="Ignore case", variable=ignore).pack(side="left", padx=8)
-    nums = {}
-    for key, label in (("max_mb", "Max MB"), ("days", "Changed in last days")):
-        ttk.Label(opts, text=label).pack(side="left", padx=4)
-        nums[key] = tk.StringVar()
-        ttk.Entry(opts, textvariable=nums[key], width=7).pack(side="left")
-    engines = ttk.Frame(app)
-    engines.grid(row=5, column=0, columnspan=3, pady=2)
-    robo, threads = tk.BooleanVar(value=NT), tk.StringVar(value="8")
-    box = ttk.Checkbutton(engines, text="Use Robocopy (Windows)", variable=robo)
-    box.pack(side="left")
-    if not NT:
-        box.state(["disabled"])
-    ttk.Label(engines, text="Threads").pack(side="left", padx=8)
-    ttk.Spinbox(engines, from_=1, to=128, textvariable=threads, width=5).pack(side="left")
-    bar = ttk.Frame(app)
-    bar.grid(row=8, column=0, columnspan=3, pady=4)
-    meter = ttk.Progressbar(app, maximum=1000)
-    meter.grid(row=9, column=0, columnspan=3, sticky="ew", padx=8)
-    status = ttk.Label(app, text="Ready")
-    status.grid(row=10, column=0, columnspan=3, sticky="w", padx=8)
-    results = ttk.Frame(app)
-    results.grid(row=11, column=0, columnspan=3, sticky="nsew", padx=8, pady=8)
-    results.columnconfigure(0, weight=1)
-    results.rowconfigure(1, weight=1)
-    head = ttk.Frame(results)
-    head.grid(row=0, column=0, columnspan=2, sticky="ew")
-    totals = ttk.Label(head, text="No results yet", font=("TkDefaultFont", 10, "bold"))
-    totals.pack(side="left")
-    report_button = ttk.Button(head, text="Open report", state="disabled")
+    page = ttk.Frame(app, padding=6)
+    page.pack(fill="both", expand=True)
+    folders = panel(page)
+    folders.pack(fill="x")
+    path_row(folders, 0, "From", "source", [("Choose…", fd.askdirectory)])
+    path_row(folders, 1, "To", "dest", [("Choose…", fd.askdirectory)])
+
+    what = panel(page)
+    what.pack(fill="x", pady=(2, 0))
+    choices = ttk.Frame(what, style="Panel.TFrame")
+    choices.grid(row=0, column=0, columnspan=3, sticky="w")
+    for key, text in MODES.items():
+        ttk.Radiobutton(choices, text=text, value=key, variable=v["mode"],
+                        command=lambda: show_list()).pack(side="left", padx=(0, 18))
+    listing = ttk.Frame(what, style="Panel.TFrame")
+    listing.columnconfigure(1, weight=1)
+
+    def generate():
+        folder = fd.askdirectory(title="Folder whose files go in the list")
+        out = folder and fd.asksaveasfilename(title="Save list as", defaultextension=".txt",
+                                              confirmoverwrite=False)
+        if out:
+            v["list_file"].set(out)
+            launch(lambda: f"Listed {make_list(folder, out)} files in {out}")
+
+    path_row(listing, 0, "List", "list_file", [("File…", fd.askopenfilename),
+             ("Folder…", fd.askdirectory)])
+    button(listing.grid_slaves(row=0, column=2)[0], "Make list…", generate).pack(side="left", padx=(6, 0))
+
+    def show_list():
+        if v["mode"].get() == "all":
+            listing.grid_remove()
+        else:
+            listing.grid(row=1, column=0, columnspan=3, sticky="ew", pady=(2, 0))
+
+    rulebox = panel(page)
+    rulebox.pack(fill="x", pady=(2, 0))
+    rulebox.columnconfigure(1, weight=1)
+    ttk.Label(rulebox, text="Rules", style="Panel.TLabel").grid(row=0, column=0, sticky="nw", padx=(0, 10))
+    rules = tk.Text(rulebox, height=2, width=20, relief="flat", highlightthickness=1, undo=True)
+    rules.grid(row=0, column=1, sticky="ew")
+    rules.insert("1.0", saved.get("rules", ""))
+    button(rulebox, "＋ Add rule", lambda: rule_dialog(
+        app, v["source"].get().strip(), v["ignore_case"].get(), add_rule,
+        THEMES[v["dark"].get()][0])).grid(row=0, column=2, sticky="n", padx=(6, 0))
+    more = panel(page)
+    opts = ttk.Frame(more, style="Panel.TFrame")
+    opts.grid(row=2, column=0, columnspan=3, sticky="w")
+    for i, (key, text) in enumerate((("update", "Update older files (keeps a backup)"),
+                                     ("ignore_case", "Ignore upper/lower case"),
+                                     ("robo", "Use Robocopy"))):
+        box = ttk.Checkbutton(opts, text=text, variable=v[key])
+        box.grid(row=0, column=i * 2, columnspan=2, sticky="w", padx=(0, 16))
+        if key == "robo" and not NT:
+            box.state(["disabled"])
+    for i, (key, text) in enumerate((("max_mb", "Largest file (MB)"), ("days", "Changed in last (days)"),
+                                     ("threads", "Threads"))):
+        ttk.Label(opts, text=text, style="Panel.TLabel").grid(row=1, column=i * 2, sticky="w", pady=(8, 0))
+        ttk.Entry(opts, textvariable=v[key], width=7).grid(row=1, column=i * 2 + 1, padx=(6, 16), pady=(8, 0), sticky="w")
+    path_row(more, 3, "History file", "record", [("Choose…", fd.asksaveasfilename)])
+
+    bar = ttk.Frame(page)
+    bar.pack(fill="x", pady=4)
+
+    def toggle_more():
+        if more.winfo_ismapped():
+            more.pack_forget()
+            more_button["text"] = "More options"
+        else:
+            more.pack(fill="x", pady=(2, 0), before=bar)
+            more_button["text"] = "Fewer options"
+
+    more_button = button(bar, "More options", toggle_more)
+    more_button.pack(side="left")
+    ttk.Checkbutton(bar, text="Dark", style="Bar.TCheckbutton", variable=v["dark"],
+                    command=lambda: theme()).pack(side="left", padx=10)
+    copy_button = button(bar, "Copy files", lambda: start(False), "Accent.TButton")
+    copy_button.pack(side="right")
+    preview_button = button(bar, "Preview", lambda: start(True))
+    preview_button.pack(side="right", padx=8)
+    cancel_button = button(bar, "Cancel", lambda: stop.set())
+    pause_button = button(bar, "Pause", lambda: pause.clear() if pause.is_set() else pause.set())
+
+    meter = ttk.Progressbar(page, maximum=1000)
+    meter.pack(fill="x")
+    status = ttk.Label(page, text="Choose two folders, then preview.", wraplength=int(880 * scale))
+    status.pack(fill="x", pady=2)
+
+    head = ttk.Frame(page)
+    head.pack(fill="x", pady=(0, 2))
+    view, search = tk.StringVar(value="All"), tk.StringVar()
+    tabs = {}
+    for name in VIEWS:
+        tabs[name] = ttk.Radiobutton(head, text=name, value=name, variable=view,
+                                     style="Tab.TRadiobutton", command=lambda: refill())
+        tabs[name].pack(side="left", padx=(0, 4))
+    report_button = button(head, "Open report", None)
     report_button.pack(side="right")
-    view = tk.StringVar(value="All")
-    chooser = ttk.Combobox(head, textvariable=view, values=list(VIEWS), state="readonly", width=16)
-    chooser.pack(side="right", padx=6)
-    ttk.Label(head, text="Show").pack(side="right")
-    table = ttk.Treeview(results, columns=("status", "file", "size", "note"), show="headings", height=9)
-    table.grid(row=1, column=0, sticky="nsew", pady=4)
-    scroll = ttk.Scrollbar(results, orient="vertical", command=table.yview)
-    scroll.grid(row=1, column=1, sticky="ns", pady=4)
+    report_button.state(["disabled"])
+    ttk.Entry(head, textvariable=search, width=20).pack(side="right", padx=8)
+    ttk.Label(head, text="Find").pack(side="right")
+
+    holder = ttk.Frame(page)
+    holder.pack(fill="both", expand=True)
+    table = ttk.Treeview(holder, columns=("status", "file", "size", "note"), show="headings", height=5)
+    scroll = ttk.Scrollbar(holder, orient="vertical", command=table.yview)
     table.configure(yscrollcommand=scroll.set)
-    for group, colour in COLOURS.items():
-        table.tag_configure(group, foreground=colour)
-    note = ttk.Label(results, text="", wraplength=680, justify="left")
-    note.grid(row=2, column=0, columnspan=2, sticky="w")
-    rows, order = [], {"key": None, "reverse": False}
+    scroll.pack(side="right", fill="y")
+    table.pack(side="left", fill="both", expand=True)
+
+    totals = dict.fromkeys(VIEWS, 0)
+    rows, shown, order = [], {}, {"key": None, "reverse": False}
+    messages, stop, pause = queue.Queue(), threading.Event(), threading.Event()
+    state = {"worker": None, "progress": None, "preview": False}
 
     def add(item):
+        if len(shown) >= MAX_ROWS:
+            return
         kind, rel, size, detail = item
-        if kind not in VIEWS[view.get()]:
+        if kind not in VIEWS[view.get()] or search.get().lower() not in rel.lower():
             return
         if not detail and kind == "DIFFERS":
-            detail = "Size differs; left unchanged"
+            detail = "Size differs, so left unchanged"
         tag = next(g for g in COLOURS if kind in VIEWS[g])
-        table.insert("", "end", tags=(tag,),
-                     values=(LABELS[kind], rel.replace("/", os.sep), human(size), detail))
+        iid = table.insert("", "end", tags=(tag,),
+                           values=(LABELS[kind], rel.replace("/", os.sep), human(size), detail))
+        shown[iid] = rel
 
     def refill(*_):
         table.delete(*table.get_children())
-        key = order["key"]
-        if key is not None:
+        shown.clear()
+        if order["key"] is not None:
             sort = [lambda r: LABELS[r[0]], lambda r: r[1].lower(),
-                    lambda r: r[2] or 0, lambda r: r[3]][key]
+                    lambda r: r[2] or 0, lambda r: r[3]][order["key"]]
             rows.sort(key=sort, reverse=order["reverse"])
         for item in rows:
             add(item)
@@ -581,45 +800,83 @@ def gui():
         order.update(key=key, reverse=order["key"] == key and not order["reverse"])
         refill()
 
-    for i, (name, width) in enumerate((("status", 100), ("file", 370), ("size", 80), ("note", 160))):
+    for i, (name, width) in enumerate((("status", 110), ("file", 430), ("size", 90), ("note", 200))):
         table.heading(name, text=name.title(), command=lambda i=i: sort_by(i))
-        table.column(name, width=width, stretch=name in ("file", "note"),
+        table.column(name, width=int(width * scale), stretch=name in ("file", "note"),
                      anchor="e" if name == "size" else "w")
-    chooser.bind("<<ComboboxSelected>>", refill)
+    def later(*_):
+        app.after_cancel(state.get("job") or app.after(0, int))
+        state["job"] = app.after(250, refill)
 
-    def show_totals():
-        parts = []
-        for kind, label in LABELS.items():
-            sizes = [r[2] or 0 for r in rows if r[0] == kind]
-            if sizes:
-                amount = f" ({human(sum(sizes))})" if kind in VIEWS["Copy / copied"] else ""
-                parts.append(f"{label}: {len(sizes)}{amount}")
-        totals["text"] = "    ".join(parts) or "No results yet"
+    search.trace_add("write", later)
+
+    def counts():
+        for name, tab in tabs.items():
+            tab["text"] = f"{name} ({totals[name]})" if rows else name
+
+    def add_rule(line):
+        text = rules.get("1.0", "end").strip()
+        rules.delete("1.0", "end")
+        rules.insert("1.0", f"{text}\n{line}".strip())
+        changed()
+        status["text"] = f"Added rule “{line}”. Preview again to see the effect."
+
+    menu = tk.Menu(app, tearoff=False)
+
+    def context(event):
+        iid = table.identify_row(event.y)
+        if not iid:
+            return
+        table.selection_set(iid)
+        rel = shown[iid]
+        ext = os.path.splitext(rel)[1]
+        menu.delete(0, "end")
+        menu.add_command(label="Skip this file", command=lambda: add_rule(as_line(rel)))
+        if ext:
+            menu.add_command(label=f"Skip all {ext} files", command=lambda: add_rule("*" + ext))
+        menu.add_command(label="Copy path", command=lambda: (app.clipboard_clear(), app.clipboard_append(rel)))
+        menu.tk_popup(event.x_root, event.y_root)
+
+    table.bind("<Button-2>" if sys.platform == "darwin" else "<Button-3>", context)
 
     def open_report(path):
         if NT:
             os.startfile(path)
         else:
-            subprocess.Popen(["xdg-open", path])
-    messages, stop, pause = queue.Queue(), threading.Event(), threading.Event()
-    state = {"worker": None, "progress": None}
+            subprocess.Popen(["open" if sys.platform == "darwin" else "xdg-open", path])
+
+    def changed(*_):
+        if not busy():
+            copy_button["text"] = "Copy files"
 
     def busy():
         return state["worker"] is not None and state["worker"].is_alive()
 
+    def settings():
+        data = {k: x.get() for k, x in v.items()}
+        data["rules"] = rules.get("1.0", "end").strip()
+        try:
+            with open(SETTINGS, "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=2)
+        except OSError:
+            pass
+
     def launch(job):
         if busy():
             return
+        settings()
         stop.clear()
         pause.clear()
         rows.clear()
+        totals.update(dict.fromkeys(VIEWS, 0))
         order["key"] = None
+        view.set("All")
         refill()
-        show_totals()
-        note["text"] = ""
+        counts()
         report_button.state(["disabled"])
         meter["value"] = 0
         state["progress"] = None
+        status["text"] = "Working…"
 
         def work():
             try:
@@ -629,76 +886,149 @@ def gui():
 
         state["worker"] = threading.Thread(target=work, daemon=True)
         state["worker"].start()
+        copy_button.state(["disabled"])
+        preview_button.state(["disabled"])
+        cancel_button.pack(side="right")
+        pause_button.pack(side="right", padx=8)
 
     def start(dry_run):
-        args = {k: x.get().strip() for k, x in v.items()}
-        args.update(rule_text=rules.get("1.0", "end"), dry_run=dry_run,
-                    update=update.get(), ignore_case=ignore.get(), copy_list=mode.get(),
-                    engine="auto" if robo.get() else "python")
-        if not threads.get().isdigit():
-            status["text"] = "Threads must be a whole number."
+        if busy():
             return
-        args["threads"] = int(threads.get())
+        s = {k: x.get() for k, x in v.items()}
+        mode = s["mode"]
+        if mode != "all" and not s["list_file"].strip():
+            status["text"] = "Choose a list, or switch to “Everything missing”."
+            return
         try:
-            args.update({k: float(x.get() or 0) for k, x in nums.items()})
+            args = dict(threads=int(s["threads"]), max_mb=float(s["max_mb"] or 0),
+                        days=float(s["days"] or 0))
         except ValueError:
-            status["text"] = "Max MB and days must be numbers."
+            status["text"] = "Threads, size and days must be numbers."
             return
-        launch(lambda: summary(run(
-            **args, log=messages.put, on_item=messages.put, stop=stop, pause=pause,
-            progress=lambda *p: state.update(progress=p))))
+        args.update(source=s["source"].strip(), dest=s["dest"].strip(),
+                    list_file=s["list_file"].strip() if mode != "all" else None,
+                    record=s["record"].strip(), copy_list=mode == "only",
+                    rule_text=rules.get("1.0", "end"), dry_run=dry_run, update=s["update"],
+                    ignore_case=s["ignore_case"], engine="auto" if s["robo"] else "python")
+        state["preview"] = dry_run
+        copy_button["text"] = "Copy files"
+        launch(lambda: summary(run(**args, log=messages.put, on_item=messages.put, stop=stop,
+                                   pause=pause, progress=lambda *p: state.update(progress=p))))
 
-    def generate():
-        folder = fd.askdirectory(title="Folder whose files should be skipped")
-        out = folder and fd.asksaveasfilename(title="Save list as", defaultextension=".txt",
-                                              confirmoverwrite=False)
-        if out:
-            v["list_file"].set(out)
-            launch(lambda: f"Listed {make_list(folder, out)} files in {out}")
-
-    for text, command in (("Preview", lambda: start(True)), ("Start copy", lambda: start(False)),
-                          ("Pause / Resume", lambda: pause.clear() if pause.is_set() else pause.set()),
-                          ("Cancel", stop.set), ("Make list from folder", generate)):
-        ttk.Button(bar, text=text, command=command).pack(side="left", padx=3)
+    def finished(text):
+        planned = [r for r in rows if r[0].startswith("WOULD")]
+        problems = sum(r[0] in VIEWS["Needs attention"] for r in rows)
+        note = f" {problems} need attention." if problems else ""
+        if len(rows) > MAX_ROWS:
+            note += f" The table shows up to {MAX_ROWS}; use Find or the report for the rest."
+        if text.startswith("ERROR"):
+            status["text"] = text
+        elif text.startswith("Listed"):
+            status["text"] = text
+        elif stop.is_set():
+            status["text"] = "Cancelled. " + text.replace("Done. ", "")
+        elif state["preview"]:
+            n = len(planned)
+            size = human(sum(r[2] or 0 for r in planned))
+            status["text"] = (f"{n} file{'s' * (n != 1)} to copy ({size})." if n else "No files to copy.") + note
+            if n:
+                copy_button["text"] = f"Copy {n} file{'s' * (n != 1)}"
+        else:
+            done = sum(r[0] in ("COPIED", "UPDATED") for r in rows)
+            status["text"] = f"Finished. {done} files copied." + note
+            meter["value"] = 1000
 
     def poll():
-        running = busy()
-        lines = []
-        while len(lines) < 500 and not messages.empty():
-            lines.append(messages.get())
-        changed = False
-        for message in lines:
-            if isinstance(message, tuple):
-                rows.append(message)
-                add(message)
-                changed = True
-            elif message.startswith("Report: "):
-                path = message[len("Report: "):]
+        for _ in range(500):
+            if messages.empty():
+                break
+            m = messages.get()
+            if isinstance(m, tuple):
+                rows.append(m)
+                for name in VIEWS:
+                    totals[name] += m[0] in VIEWS[name]
+                add(m)
+                state["dirty"] = True
+            elif m.startswith("Report: "):
+                path = m[len("Report: "):]
                 if os.path.isfile(path):
                     report_button.configure(command=lambda p=path: open_report(p))
                     report_button.state(["!disabled"])
-                else:
-                    note["text"] = message
-            elif not message.startswith("Done."):
-                note["text"] = message
-        if changed:
-            show_totals()
-        if state["progress"]:
-            sent, total, rel = state["progress"]
-            meter["value"] = 1000 * sent / max(total, 1)
-            status["text"] = f"{sent / 1048576:.1f} of {total / 1048576:.1f} MB: {rel}"
-        if running:
+            elif m.startswith(("Done.", "ERROR", "Listed")):
+                state["final"] = m
+        if state.pop("dirty", False):
+            counts()
+        if busy():
+            pause_button["text"] = "Resume" if pause.is_set() else "Pause"
             if pause.is_set():
                 status["text"] = "Paused"
-        elif messages.empty():
-            status["text"] = "Ready"
+            elif state["progress"]:
+                sent, total, rel = state["progress"]
+                meter["value"] = 1000 * sent / max(total, 1)
+                status["text"] = f"{human(sent)} of {human(total)}: {rel}"
+        elif messages.empty() and "final" in state:
+            copy_button.state(["!disabled"])
+            preview_button.state(["!disabled"])
+            cancel_button.pack_forget()
+            pause_button.pack_forget()
+            finished(state.pop("final"))
         app.after(100, poll)
 
-    def close():
-        stop.set()
-        app.after(100, close) if busy() else app.destroy()
+    def theme():
+        bg, panel_bg, fg, muted, line, accent, green, red = THEMES[v["dark"].get()]
+        s = ttk.Style()
+        s.theme_use("clam")
+        s.configure(".", background=bg, foreground=fg, fieldbackground=panel_bg, font=(font, 10),
+                    bordercolor=line, lightcolor=line, darkcolor=line, troughcolor=line,
+                    insertcolor=fg, focuscolor=accent)
+        s.configure("Panel.TFrame", background=panel_bg)
+        s.configure("Panel.TLabel", background=panel_bg)
+        s.configure("Muted.TLabel", background=panel_bg, foreground=muted)
+        for name in ("TRadiobutton", "TCheckbutton"):
+            s.configure(name, background=panel_bg, indicatorbackground=panel_bg, indicatorforeground=accent)
+            s.map(name, background=[("active", panel_bg)])
+        s.configure("Bar.TCheckbutton", background=bg)
+        s.map("Bar.TCheckbutton", background=[("active", bg)])
+        s.layout("Bar.TRadiobutton", s.layout("TRadiobutton"))
+        s.configure("Bar.TRadiobutton", background=bg)
+        s.map("Bar.TRadiobutton", background=[("active", bg)])
+        s.configure("TButton", background=panel_bg, padding=(10, 1))
+        s.map("TButton", background=[("active", line)], foreground=[("disabled", muted)])
+        s.configure("Accent.TButton", background=accent, foreground="#ffffff", font=(font, 10, "bold"),
+                    padding=(16, 2))
+        s.map("Accent.TButton", background=[("disabled", line), ("active", accent)])
+        s.layout("Tab.TRadiobutton", s.layout("TButton"))
+        s.configure("Tab.TRadiobutton", background=bg, padding=(8, 1), anchor="center")
+        s.map("Tab.TRadiobutton", background=[("selected", accent), ("active", line)],
+              foreground=[("selected", "#ffffff")])
+        s.configure("Horizontal.TProgressbar", background=accent, thickness=4)
+        s.configure("Treeview", background=panel_bg, fieldbackground=panel_bg, rowheight=int(21 * scale))
+        s.configure("Treeview.Heading", background=bg, font=(font, 10, "bold"), padding=1)
+        s.map("Treeview", background=[("selected", accent)], foreground=[("selected", "#ffffff")])
+        app.configure(background=bg)
+        rules.configure(background=panel_bg, foreground=fg, insertbackground=fg,
+                        highlightbackground=line, highlightcolor=accent, font=(font, 10))
+        menu.configure(background=panel_bg, foreground=fg)
+        for group, colour in zip(COLOURS, (green, red, muted)):
+            table.tag_configure(group, foreground=colour)
 
+    def close():
+        settings()
+        stop.set()
+        app.after(100, finish)
+
+    def finish():
+        app.after(100, finish) if busy() else app.destroy()
+
+    for x in v.values():
+        x.trace_add("write", changed)
+    rules.bind("<KeyRelease>", changed)
+    app.bind("<Control-p>", lambda e: start(True))
+    app.bind("<Control-Return>", lambda e: start(False))
+    app.bind("<Escape>", lambda e: stop.set())
     app.protocol("WM_DELETE_WINDOW", close)
+    theme()
+    show_list()
     poll()
     app.mainloop()
 
